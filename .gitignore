@@ -1,0 +1,11 @@
+# Public repository: deny unreviewed files by default.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/requirements-build.txt
+!/NC-Edit-Issuer.spec
+!/owner/
+!/owner/nc_license.py
+!/owner/linux-client.tpl
+!/owner/runtime.zip

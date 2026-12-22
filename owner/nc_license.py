@@ -531,6 +531,57 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization as ser
 
 
+# The Linux client template ends above. Windows is a separate namespace;
+# preserve the existing Linux keys, database rows and generated client bytes.
+_linux_profile_parts = profile_parts
+_linux_parse_machine = parse_machine
+_linux_check_token = check_token
+WIN_CONTEXT = b"GW/NC-EDIT/windows/permanent/uuid-disk/v1\x00"
+
+
+def profile_parts(fp):
+    if re.fullmatch(r"W:[0-9a-f]{64}", fp):
+        return "3", bytes.fromhex(fp[2:]), WIN_CONTEXT
+    return _linux_profile_parts(fp)
+
+
+def mode_name(fp):
+    return {"1": "Linux 标准", "2": "Linux 兼容", "3": "Windows"}[profile_parts(fp)[0]]
+
+
+def parse_machine(text):
+    code = "".join(text.split()).upper()
+    if not code.startswith("NCM3-"):
+        if not code.startswith(("NCM1-", "NCM2-")):
+            raise Problem("请复制完整的 NCM1-、NCM2- 或 NCM3- 机器码。")
+        return _linux_parse_machine(code)
+    if not re.fullmatch(r"NCM3-[A-Z2-7]{58}", code):
+        raise Problem("Windows 机器码格式有误。")
+    raw = base64.b32decode(code[5:] + "======")
+    fp = "W:" + raw[:32].hex()
+    if not hmac.compare_digest(code, machine_code(fp)):
+        raise Problem("Windows 机器码校验失败，请重新复制。")
+    return fp
+
+
+def check_token(public, token, fp):
+    if not fp.startswith("W:"):
+        return _linux_check_token(public, token, fp)
+    _, expected, context = profile_parts(fp)
+    code = "".join(token.split())
+    if not re.fullmatch(r"NCL3-[A-Za-z0-9_-]{144}", code):
+        raise Problem("Windows 授权码格式不正确。")
+    raw = base64.urlsafe_b64decode(code[5:])
+    try:
+        Ed25519PublicKey.from_public_bytes(public).verify(raw[44:], context + raw[:44])
+    except (ValueError, InvalidSignature):
+        raise Problem("Windows 授权签名验证失败。") from None
+    if not hmac.compare_digest(raw[12:44], expected):
+        raise Problem("Windows 授权与申请机器码不匹配。")
+    return raw[:12].hex().upper()
+
+
+
 def station():
     # Never keep credentials in the unpacked EXE or on a removable drive.
     local = os.environ.get("LOCALAPPDATA")
@@ -779,8 +830,16 @@ def self_test():
                        client["machine_code"](fp) == machine_code(fp),
                        client["machine_code"](compat) == machine_code(compat),
                        client["check_token"](pub,dual,compat) == body[:12].hex().upper()])
+    win = "W:" + fp
+    win_code = encode_token(body + key.sign(WIN_CONTEXT + body), "3")
+    checks.extend([parse_machine(machine_code(win)) == win,
+                   check_token(pub,win_code,win) == body[:12].hex().upper(),
+                   rejects(check_token,pub,win_code,fp),
+                   rejects(check_token,pub,"NCL3-"+token[5:],win),
+                   rejects(check_token,pub,"NCL1-"+win_code[5:],fp),
+                   rejects(check_token,pub,win_code,"W:"+"0"*64)])
     if sys.stdout is not None:
-        print("SELF-TEST: %d/%d | Windows issuer -> Debian 12 client" % (sum(checks),len(checks)))
+        print("SELF-TEST: %d/%d | Windows + Debian 12" % (sum(checks),len(checks)))
     return 0 if all(checks) else 1
 
 
@@ -790,8 +849,8 @@ def issuer_gui():
         ctypes.windll.user32.SetProcessDPIAware()
     except (OSError, AttributeError):
         pass
-    root,p,tk,ttk,fd,msg,prompt=window("永久授权管理器","Windows 签发端    /    Debian 12    ·    标准与兼容双模式    ·    完全离线")
-    root.title("NC EDIT  |  永久授权管理器   1.3  ·  双模式离线授权")
+    root,p,tk,ttk,fd,msg,prompt=window("永久授权管理器","Windows 签发端    /    Windows + Debian 12    ·    永久离线授权")
+    root.title("NC EDIT  |  永久授权管理器   1.4  ·  Windows / Linux 离线授权")
     from tkinter import font
     font.nametofont("TkDefaultFont").configure(family="Microsoft YaHei UI",size=10)
     style=ttk.Style(root)
@@ -801,7 +860,7 @@ def issuer_gui():
     style.configure("TLabel",font=("Microsoft YaHei UI",10))
     style.configure("Accent.TButton",font=("Microsoft YaHei UI",10,"bold"))
     root.resizable(True,True)
-    status=tk.StringVar(value="签发密钥已存在" if key_path().exists() else "首次使用：初始化密钥 → 生成 Linux 客户端 → 接收机器码 → 签发")
+    status=tk.StringVar(value="签发密钥已存在" if key_path().exists() else "首次使用请初始化密钥；已有签发环境请勿重新初始化。")
     ttk.Label(p,textvariable=status,foreground="#1469bb",wraplength=650).pack(anchor="w")
 
     def password():
@@ -860,7 +919,7 @@ def issuer_gui():
         form.columnconfigure(idx,weight=1)
         ttk.Label(form,text=label).grid(row=0,column=idx,sticky="w")
         ttk.Entry(form,textvariable=v).grid(row=1,column=idx,padx=(0,8),ipady=5,sticky="ew")
-    hint=tk.StringVar(value="客户机器码    /    自动识别 NCM1- 标准模式、NCM2- 兼容模式")
+    hint=tk.StringVar(value="客户机器码    /    NCM3- Windows  ·  NCM1/2- Linux")
     ttk.Label(p,textvariable=hint,foreground="#1469bb").pack(anchor="w",pady=(10,0))
     ttk.Entry(p,width=74,textvariable=request,font=("Consolas",11)).pack(fill="x",ipady=4)
     def load():
@@ -883,11 +942,11 @@ def issuer_gui():
     def clear(*_):
         result.set("")
         if not request.get().strip():
-            hint.set("客户机器码    /    自动识别 NCM1- 标准模式、NCM2- 兼容模式")
+            hint.set("客户机器码    /    NCM3- Windows  ·  NCM1/2- Linux")
             return
         try:
             selected=parse_machine(request.get())
-            hint.set("客户机器码    /    "+mode_name(selected)+("：序列号 + 第一网口" if selected.startswith("C:") else "：序列号 + WWN + 第一网口"))
+            hint.set("客户机器码    /    "+mode_name(selected)+("：主机 UUID + 系统盘" if selected.startswith("W:") else "：序列号 + 第一网口" if selected.startswith("C:") else "：序列号 + WWN + 第一网口"))
         except Problem:
             hint.set("客户机器码    /    请输入完整有效的机器码")
     for var in (customer,device,request):
@@ -900,7 +959,7 @@ def issuer_gui():
         parse_machine(value)
         request.set("".join(value.split()).upper())
     buttons(p,ttk,[("签发永久授权",sign),("粘贴机器码",paste),("导入申请文件",load)])
-    ttk.Label(p,text="客户授权码  /  NCL1- 标准模式  ·  NCL2- 兼容模式").pack(anchor="w")
+    ttk.Label(p,text="客户授权码  /  NCL3- Windows  ·  NCL1/2- Linux").pack(anchor="w")
     ttk.Label(p,textvariable=result,wraplength=610,background="#eff5fc",padding=10,
               font=("Consolas",11)).pack(fill="x")
     def export_license():
@@ -915,7 +974,7 @@ def issuer_gui():
         copy_value(root,result.get())
         status.set("授权码已复制，可直接发给客户。")
     buttons(p,ttk,[("复制授权码",copy_license),("导出授权文件",export_license)])
-    ttk.Label(p,text="只向客户发送 .pyz 和授权码或 .lic 文件。私钥、口令和管理器仅限内部使用。",
+    ttk.Label(p,text="Windows 只需发送授权码或 .lic。私钥、口令和管理器仅限内部使用。",
               foreground="#52677e",wraplength=630).pack(anchor="w")
     root.report_callback_exception=lambda typ,e,tb:msg.showerror("操作未完成",str(e))
     root.mainloop()
@@ -929,7 +988,7 @@ def secret():
 
 
 def manager():
-    parser=argparse.ArgumentParser(description="NC EDIT · Windows 签发管理器 / Debian 12 永久离线客户端")
+    parser=argparse.ArgumentParser(description="NC EDIT · Windows 签发管理器 / Windows 和 Debian 12 永久离线客户端")
     sub=parser.add_subparsers(dest="action")
     sub.add_parser("init",help="首次初始化加密私钥")
     make=sub.add_parser("build",help="生成仅含验证公钥的客户程序")
